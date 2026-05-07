@@ -42,11 +42,22 @@
 
 import express, { type Request, type Response } from 'express';
 import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { IAClient } from '../ia-core/client.js';
 import { buildSeriesMetadata } from '../ia-core/episode-parser.js';
 import { ChromecastService } from '../caster/chromecast.js';
 import { openDb, getDb, upsertItem, recordPlayback, getItem } from '../storage/db.js';
+import { authMiddleware, isAuthEnabled, login, logout } from './auth.js';
+import {
+  searchBooks,
+  getBook,
+  downloadBook,
+  listWishlist,
+  addToWishlist,
+  removeFromWishlist,
+} from './books.js';
 
 const PORT = parseInt(process.env.PORT ?? '4848', 10);
 const BIND = process.env.BIND ?? '0.0.0.0';
@@ -59,6 +70,9 @@ cast.startDiscovery();
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+
+// Password gate (no-op if IA_PASSWORD not set in env).
+app.use(authMiddleware);
 
 // ----------------------------------------------------------------- middleware
 
@@ -77,7 +91,20 @@ function asyncHandler<T extends Request>(
 
 // --------------------------------------------------------------------- routes
 
-app.get('/api/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
+app.get('/api/health', (_req, res) =>
+  res.json({ ok: true, ts: Date.now(), authRequired: isAuthEnabled() }),
+);
+
+app.post('/api/login', login);
+app.post('/api/logout', logout);
+
+// ----- books (the real product surface for the EPUB use case) -----
+app.get('/api/books', asyncHandler(searchBooks));
+app.get('/api/books/:id', asyncHandler(getBook));
+app.get('/api/books/:id/download/:format', asyncHandler(downloadBook));
+app.get('/api/wishlist', listWishlist);
+app.post('/api/wishlist', asyncHandler(addToWishlist));
+app.delete('/api/wishlist/:id', removeFromWishlist);
 
 // Search & metadata
 app.get(
@@ -280,7 +307,27 @@ app.post(
   }),
 );
 
-// 404
+// ---------------------------- static frontend -----------------------------
+// Serves src/web/dist/ if present, falling back to a tiny built-in landing
+// page so the server is useful even before `npm run build` in src/web.
+const WEB_DIST = join(process.cwd(), 'src', 'web', 'dist');
+if (existsSync(WEB_DIST)) {
+  app.use(express.static(WEB_DIST, { index: 'index.html' }));
+  app.get('/', (_req, res) => res.sendFile(join(WEB_DIST, 'index.html')));
+} else {
+  app.get('/', (_req, res) => {
+    res.type('html').send(`<!doctype html>
+<meta charset="utf-8">
+<title>ia-supernode</title>
+<style>body{font:14px system-ui;background:#0b0d12;color:#dbe1ea;padding:48px;max-width:540px;margin:auto}h1{font-size:18px;margin:0 0 12px}code{background:#1a1f2b;padding:2px 6px;border-radius:4px}</style>
+<h1>ia-supernode</h1>
+<p>Backend is up. Frontend hasn't been built yet.</p>
+<p>From the repo root: <code>cd src/web &amp;&amp; npm install &amp;&amp; npm run build</code></p>
+<p>Or hit the API directly. Try <code>GET /api/books?q=tolkien</code>.</p>`);
+  });
+}
+
+// 404 (API only — non-API routes fall through to the static handler above)
 app.use((req, res) => res.status(404).json({ error: 'not found', path: req.path }));
 
 // ------------------------------------------------------------------- ws & boot
